@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.guest import guest_mode_enabled, guest_tool_allowed
 from core.security.workspace_policy import (
     DENY,
     READ,
@@ -61,6 +62,11 @@ class ToolPermissionGate:
         approved: bool = False,
     ) -> ToolPermissionDecision:
         args = args or {}
+
+        if guest_mode_enabled() and not guest_tool_allowed(tool_name):
+            return ToolPermissionDecision(
+                DENY, f"{tool_name} is disabled in the public demo", "high"
+            )
 
         if _env_bool("MY_AGENT_AUTO_APPROVE_TOOLS", False):
             return ToolPermissionDecision(ALLOW, "auto approval enabled")

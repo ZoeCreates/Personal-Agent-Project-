@@ -13,6 +13,7 @@
         <h1>My Agent</h1>
         <div style="display: flex; gap: 8px; align-items: center">
           <button id="clear-btn" onclick="clearHistory()">Clear</button>
+          {% if not guest_mode %}
           <a
             href="/settings"
             class="nav-link"
@@ -23,6 +24,7 @@
             "
             >⚙️ Settings</a
           >
+          {% endif %}
           {% if auth_enabled %}
           <form method="post" action="/logout" style="margin: 0">
             <button type="submit">Log out</button>
@@ -30,6 +32,14 @@
           {% endif %}
         </div>
       </div>
+
+      {% if guest_mode %}
+      <div class="approval-banner" id="guest-banner">
+        <span id="guest-banner-text">
+          Public demo · read-only tools (calculator, search, stocks, time) · limited messages per day
+        </span>
+      </div>
+      {% endif %}
 
       <div class="approval-banner hidden" id="approval-banner">
         <span id="approval-banner-text"></span>
@@ -67,6 +77,21 @@
         messages.scrollTop = messages.scrollHeight;
       }
 
+      async function refreshGuestStatus() {
+        const banner = document.getElementById("guest-banner-text");
+        if (!banner) return;
+        try {
+          const res = await fetch("/api/guest-status");
+          const s = await res.json();
+          if (s.guest) {
+            banner.innerText =
+              "Public demo · read-only tools (calculator, search, stocks, time) · " +
+              s.remaining + " of " + s.limit + " messages left today";
+          }
+        } catch (_) {}
+      }
+      refreshGuestStatus();
+
       function sendMessage() {
         const text = input.value.trim();
         if (!text) return;
@@ -101,6 +126,7 @@
             started = true;
           } else if (type === "done") {
             es.close();
+            refreshGuestStatus();
           }
         };
 

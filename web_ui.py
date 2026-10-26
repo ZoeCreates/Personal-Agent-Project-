@@ -22,6 +22,7 @@ from dotenv import load_dotenv
 from core.memory import init_db, clear_history
 from core.message_bus import MessageBus
 from core.channels.web import WebChannel
+from core.guest import get_guest_limiter, guest_mode_enabled
 from core.llm import has_llm_credentials
 from core.mcp_setup import create_mcp_client
 from core.runner import AgentRunner
@@ -37,15 +38,20 @@ app = Flask(__name__, static_folder=static_folder, static_url_path="/static")
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 # 设置 WEB_PASSWORD 后需要登录；未设置时（本地开发）保持开放
+# GUEST_MODE=1 时免登录对外开放，但只给只读工具并限制用量（见 core/guest.py）
 WEB_PASSWORD = os.getenv("WEB_PASSWORD", "")
-if WEB_PASSWORD:
+GUEST_MODE = guest_mode_enabled()
+AUTH_ENABLED = bool(WEB_PASSWORD) and not GUEST_MODE
+if AUTH_ENABLED:
     # 由密码派生 session 密钥：重启后登录不失效，改密码后旧登录全部失效
     app.secret_key = hashlib.sha256(
         f"my-agent-web-session:{WEB_PASSWORD}".encode()
     ).digest()
-    app.config["SESSION_COOKIE_SECURE"] = bool(os.getenv("RAILWAY_ENVIRONMENT"))
 else:
-    app.secret_key = secrets.token_bytes(32)
+    app.secret_key = os.getenv("SECRET_KEY") or secrets.token_bytes(32)
+if AUTH_ENABLED or GUEST_MODE:
+    app.config["SESSION_COOKIE_SECURE"] = bool(os.getenv("RAILWAY_ENVIRONMENT"))
+    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
 LOGIN_MAX_FAILURES = 10
 LOGIN_WINDOW_SECONDS = 15 * 60
@@ -74,15 +80,17 @@ bus.register_channel(web_channel)
 
 @app.context_processor
 def inject_auth_flag():
-    return {"auth_enabled": bool(WEB_PASSWORD)}
+    return {"auth_enabled": AUTH_ENABLED, "guest_mode": GUEST_MODE}
 
 
 def current_user_id() -> str:
     """每个浏览器一个独立会话；本地无密码模式沿用原来的 web_user。"""
-    if not WEB_PASSWORD:
+    if not AUTH_ENABLED and not GUEST_MODE:
         return "web_user"
     if "uid" not in session:
         session["uid"] = f"web_{secrets.token_hex(8)}"
+        # 访客的每日额度跟着 cookie，关掉浏览器也不会重置
+        session.permanent = True
     return session["uid"]
 
 
@@ -101,7 +109,14 @@ def _safe_next(target: str | None) -> str:
 
 @app.before_request
 def require_login():
-    if not WEB_PASSWORD or session.get("authed"):
+    if GUEST_MODE and (
+        (request.method == "POST" and request.path == "/api/settings")
+        or request.path == "/api/workspace-policy"
+    ):
+        return jsonify({"error": "disabled in the public demo"}), 403
+    if GUEST_MODE and request.path == "/settings":
+        return redirect("/")
+    if not AUTH_ENABLED or session.get("authed"):
         return None
     if request.path == "/login" or request.path.startswith("/static/"):
         return None
@@ -112,7 +127,7 @@ def require_login():
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
-    if not WEB_PASSWORD:
+    if not AUTH_ENABLED:
         return redirect("/")
     next_url = _safe_next(request.values.get("next"))
     if request.method == "GET":
@@ -148,6 +163,32 @@ def logout():
     return redirect("/login")
 
 
+def _guest_rejection(text: str) -> str | None:
+    """访客模式下检查并计数；返回拒绝原因，通过则返回 None。"""
+    if not GUEST_MODE:
+        return None
+    if text.strip().lower() == "/dream":
+        return "That command is disabled in the public demo."
+    decision = get_guest_limiter().check_and_count(
+        current_user_id(), request.remote_addr or "unknown", text
+    )
+    return None if decision.allowed else decision.reason
+
+
+@app.route("/api/guest-status")
+def guest_status():
+    if not GUEST_MODE:
+        return jsonify({"guest": False})
+    limiter = get_guest_limiter()
+    return jsonify(
+        {
+            "guest": True,
+            "remaining": limiter.remaining(current_user_id()),
+            "limit": limiter.max_per_visitor(),
+        }
+    )
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -162,6 +203,9 @@ def chat():
     user_input = data.get("message", "").strip()
     if not user_input:
         return jsonify({"error": "empty message"}), 400
+    rejection = _guest_rejection(user_input)
+    if rejection:
+        return jsonify({"error": rejection}), 429
     try:
         msg = web_channel.format_incoming(
             {"user_id": current_user_id(), "text": user_input}
@@ -198,6 +242,19 @@ def chat_stream():
     user_input = request.args.get("message", "").strip()
     if not user_input:
         return jsonify({"error": "empty message"}), 400
+
+    rejection = _guest_rejection(user_input)
+    if rejection:
+
+        def rejected_stream():
+            yield _sse_payload("error", rejection)
+            yield _sse_payload("done", None)
+
+        return Response(
+            stream_with_context(rejected_stream()),
+            mimetype="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     user_id = current_user_id()
 

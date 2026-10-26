@@ -39,7 +39,7 @@ async def _connect_with_timeout(
 async def create_mcp_client() -> MCPClient:
     policy = get_workspace_policy()
     mcp = MCPClient(policy=policy)
-    if _env_bool("MY_AGENT_DISABLE_MCP"):
+    if _env_bool("MY_AGENT_DISABLE_MCP") or _env_bool("GUEST_MODE"):
         print("  [MCP] 已禁用 MCP 启动")
         return mcp
 

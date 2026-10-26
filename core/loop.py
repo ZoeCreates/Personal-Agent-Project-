@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Iterator
 
 from core.context import AgentContext
+from core.guest import GUEST_PROMPT_NOTE, guest_mode_enabled, guest_tool_allowed
 from core.memory import load_history, save_message
 from core.runner import AgentRunner
 from core.tools import TOOLS
@@ -21,7 +22,9 @@ class AgentLoop:
     ):
         self.user_id = user_id
         self.mcp = mcp
-        self.runner = runner or AgentRunner()
+        self.runner = runner or AgentRunner(
+            max_tool_steps=3 if guest_mode_enabled() else None
+        )
         self.system_prompt = self.build_system_prompt()
 
     def run(self, user_input: str) -> str:
@@ -56,12 +59,17 @@ class AgentLoop:
         if history:
             print(f"  [记忆加载] 用户 {self.user_id}，读取 {len(history)} 条历史")
 
+        if guest_mode_enabled():
+            tools = [t for t in TOOLS if guest_tool_allowed(t["function"]["name"])]
+        else:
+            tools = TOOLS + (self.mcp.tools if self.mcp else [])
+
         return AgentContext(
             user_id=self.user_id,
             user_input=user_input,
             system_prompt=self.system_prompt,
             history=history,
-            tools=TOOLS + (self.mcp.tools if self.mcp else []),
+            tools=tools,
             mcp=self.mcp,
         )
 
@@ -112,4 +120,4 @@ Rules:
 - When using GitHub tools, always use the username "{github_username}" unless the user explicitly mentions a different account.
 - You CAN set reminders using the set_reminder tool. When user says "remind me to X at Y", call set_reminder immediately.
 - Always summarize tool results in clear, natural language. Never show raw JSON.
-- Answer directly and concisely. No disclaimers."""
+- Answer directly and concisely. No disclaimers.{GUEST_PROMPT_NOTE if guest_mode_enabled() else ""}"""
