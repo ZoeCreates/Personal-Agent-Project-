@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from core.session_lock import get_session_lock, session_key
+from core.memory import format_tool_notes
 
 COMPRESS_THRESHOLD = 30  # 超过这么多行就触发压缩
 TOKEN_THRESHOLD = 8000  # 估算 token 数超过此值也触发压缩
@@ -55,6 +56,8 @@ def estimate_tokens(messages: list) -> int:
     total = 0
     for m in messages:
         content = m.get("content", "")
+        if m.get("tools"):
+            content = format_tool_notes(m["tools"]) + str(content)
         if isinstance(content, list):
             content = " ".join(
                 b.get("text", "") if isinstance(b, dict) else str(b) for b in content
@@ -265,6 +268,8 @@ def _rewrite_memory_md(messages: list) -> None:
         else:
             role_label = "AI"
         content = m.get("content", "")
+        if m.get("tools"):
+            content = format_tool_notes(m["tools"]) + str(content)
         if isinstance(content, list):
             content = " ".join(
                 block.get("text", "") if isinstance(block, dict) else str(block)
@@ -323,6 +328,8 @@ def _summarize(messages: list) -> str:
             role_label = "AI"
         ts = m.get("timestamp", "")
         content = m.get("content", "")
+        if m.get("tools"):
+            content = format_tool_notes(m["tools"]) + str(content)
         if isinstance(content, list):
             # tool_use 等复杂结构，取文字部分
             content = " ".join(

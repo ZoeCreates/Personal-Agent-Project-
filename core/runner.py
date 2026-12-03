@@ -108,7 +108,8 @@ class AgentRunner:
 
             messages.append({"role": "assistant", "content": list(wrapped)})
             for tool_call in wrapped.tool_calls:
-                result, _trace = self._execute_tool(context, tool_call)
+                result, trace = self._execute_tool(context, tool_call)
+                yield ("trace", trace)
                 messages.append(self._tool_result_message(tool_call.id, result))
                 if self._is_approval_waiting_result(result):
                     yield ("text", result)
