@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Iterator
 
-from core.context import AgentContext
+from core.context import AgentContext, ToolTrace
 from core.guest import GUEST_PROMPT_NOTE, guest_mode_enabled, guest_tool_allowed
 from core.memory import load_history, save_message, tool_records
 from core.runner import AgentRunner
@@ -87,9 +87,16 @@ class AgentLoop:
             "user what happened in plain language."
         )
         context = self.build_context(note, persist_user=False)
-        reply = self.runner.run(context).content
+        run = self.runner.run(context)
+        reply = run.content
         if reply:
-            save_message(self.user_id, "assistant", reply)
+            approved = ToolTrace(name=tool_name, args=args, result=result, success=success)
+            save_message(
+                self.user_id,
+                "assistant",
+                reply,
+                tools=tool_records([approved, *run.tool_traces]),
+            )
         return reply
 
     def build_context(self, user_input: str, persist_user: bool = True) -> AgentContext:

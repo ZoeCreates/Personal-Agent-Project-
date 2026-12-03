@@ -99,7 +99,7 @@ class ContinueAfterApprovalTest(unittest.TestCase):
         runner = FakeRunner("I updated a.txt for you.")
         saved = []
         with patch("core.loop.load_history", return_value=[]), patch(
-            "core.loop.save_message", side_effect=lambda *a: saved.append(a)
+            "core.loop.save_message", side_effect=lambda *a, **kw: saved.append((a, kw))
         ):
             loop = AgentLoop(user_id="u1", runner=runner)
             reply = loop.continue_after_approval(
@@ -113,7 +113,11 @@ class ContinueAfterApprovalTest(unittest.TestCase):
         note = runner.contexts[0].user_input
         self.assertIn("approved", note)
         self.assertIn("已写入: a.txt", note)
-        self.assertEqual(saved, [("u1", "assistant", "I updated a.txt for you.")])
+        self.assertEqual(len(saved), 1)
+        args, kwargs = saved[0]
+        self.assertEqual(args, ("u1", "assistant", "I updated a.txt for you."))
+        self.assertEqual(kwargs["tools"][0]["name"], "write_file")
+        self.assertEqual(kwargs["tools"][0]["result"], "已写入: a.txt")
 
 
 class WebApproveFlowTest(unittest.TestCase):
