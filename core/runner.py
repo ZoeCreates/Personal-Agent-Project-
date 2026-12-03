@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -12,6 +14,32 @@ from core.security.approval_store import get_approval_store
 from core.security.tool_permission import get_tool_permission_gate
 from core.tools import TOOL_FUNCTIONS
 from core.tool_audit import log_tool_call
+
+# Built-in tools run on worker threads so a hung call (slow API, dead network)
+# can't block the reply forever. Python can't kill a thread, so a timed-out call
+# keeps its worker until it returns; the pool is sized so a few stuck calls
+# don't starve the rest.
+_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=8, thread_name_prefix="tool")
+
+
+def builtin_tool_timeout() -> float:
+    try:
+        return float(os.getenv("MY_AGENT_TOOL_TIMEOUT", "").strip() or 30)
+    except ValueError:
+        return 30.0
+
+
+class ToolTimeoutError(Exception):
+    pass
+
+
+def run_with_timeout(func, args: dict, timeout: float):
+    future = _TOOL_EXECUTOR.submit(func, **args)
+    try:
+        return future.result(timeout=timeout)
+    except FutureTimeoutError:
+        future.cancel()  # only helps if it never started
+        raise ToolTimeoutError(f"超过 {timeout:g} 秒")
 
 
 class AgentRunner:
@@ -156,12 +184,16 @@ class AgentRunner:
             else:
                 func = TOOL_FUNCTIONS.get(name)
                 if func:
-                    result = func(**args)
+                    result = run_with_timeout(func, args, builtin_tool_timeout())
                 elif context.mcp and name in context.mcp.tool_map:
                     result = context.mcp.call_tool_sync(name, args)
                 else:
                     success = False
                     result = f"未知工具: {name}"
+        except ToolTimeoutError as exc:
+            success = False
+            error = f"timeout: {exc}"
+            result = f"工具执行超时（{exc}）: {name}"
         except Exception as exc:
             success = False
             error = str(exc)

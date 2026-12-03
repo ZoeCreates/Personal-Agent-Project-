@@ -135,7 +135,8 @@ def get_notion_todos(status: str = "not_started") -> str:
     res = requests.post(
         f"https://api.notion.com/v1/databases/{database_id}/query",
         headers=headers,
-        json=body
+        json=body,
+        timeout=15,
     )
     if res.status_code != 200:
         return f"查询失败: {res.text}"
