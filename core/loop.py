@@ -6,7 +6,7 @@ from typing import Iterator
 
 from core.context import AgentContext
 from core.guest import GUEST_PROMPT_NOTE, guest_mode_enabled, guest_tool_allowed
-from core.memory import load_history, save_message
+from core.memory import load_history, save_message, tool_records
 from core.runner import AgentRunner
 from core.tools import TOOLS
 
@@ -31,27 +31,42 @@ class AgentLoop:
         context = self.build_context(user_input)
         result = self.runner.run(context)
         if result.content:
-            save_message(self.user_id, "assistant", result.content)
+            save_message(
+                self.user_id,
+                "assistant",
+                result.content,
+                tools=tool_records(result.tool_traces),
+            )
         return result.content
 
     def stream(self, user_input: str) -> Iterator[tuple[str, object]]:
         context = self.build_context(user_input)
         final_content = ""
+        traces = []
+
+        def save_reply():
+            save_message(
+                self.user_id, "assistant", final_content, tools=tool_records(traces)
+            )
 
         for event_type, data in self.runner.stream(context):
+            if event_type == "trace":
+                traces.append(data)  # kept for the session file, not sent to channels
+                continue
             if event_type == "final":
                 final_content = str(data or "")
                 continue
             if event_type == "done":
                 if final_content:
-                    save_message(self.user_id, "assistant", final_content)
+                    save_reply()
                     final_content = ""
+                    traces = []
                 yield (event_type, data)
                 continue
             yield (event_type, data)
 
         if final_content:
-            save_message(self.user_id, "assistant", final_content)
+            save_reply()
 
     def build_context(self, user_input: str) -> AgentContext:
         # Rebuild every turn so MEMORY.md / SOUL.md / skills updates take effect
