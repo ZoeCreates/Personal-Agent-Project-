@@ -78,6 +78,9 @@ class AgentLoop:
         return reply
 
     def build_context(self, user_input: str, persist_user: bool = True) -> AgentContext:
+        # Rebuild every turn so MEMORY.md / SOUL.md / skills updates take effect
+        # without restarting the process or clearing the conversation.
+        self.system_prompt = self.build_system_prompt()
         history = load_history(self.user_id)
         if persist_user:
             save_message(self.user_id, "user", user_input)
