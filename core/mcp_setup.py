@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 
 from core.mcp_client import MCPClient
@@ -18,7 +17,7 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in TRUTHY
 
 
-async def _connect_with_timeout(
+def _connect_with_timeout(
     mcp: MCPClient,
     *,
     server_name: str,
@@ -28,15 +27,18 @@ async def _connect_with_timeout(
 ) -> None:
     timeout = float(os.getenv("MY_AGENT_MCP_CONNECT_TIMEOUT", "10"))
     try:
-        await asyncio.wait_for(
-            mcp.connect(server_name=server_name, command=command, args=args, env=env),
+        mcp.connect(
+            server_name=server_name,
+            command=command,
+            args=args,
+            env=env,
             timeout=timeout,
         )
     except Exception as exc:
-        print(f"  [MCP] 跳过 {server_name}: {exc}")
+        print(f"  [MCP] 跳过 {server_name}: {exc!r}")
 
 
-async def create_mcp_client() -> MCPClient:
+def create_mcp_client() -> MCPClient:
     policy = get_workspace_policy()
     mcp = MCPClient(policy=policy)
     if _env_bool("MY_AGENT_DISABLE_MCP") or _env_bool("GUEST_MODE"):
@@ -44,7 +46,7 @@ async def create_mcp_client() -> MCPClient:
         return mcp
 
     filesystem_root = policy.filesystem_root()
-    await _connect_with_timeout(
+    _connect_with_timeout(
         mcp,
         server_name="filesystem",
         command="npx",
@@ -52,7 +54,7 @@ async def create_mcp_client() -> MCPClient:
     )
     github_token = os.getenv("GITHUB_TOKEN")
     if github_token:
-        await _connect_with_timeout(
+        _connect_with_timeout(
             mcp,
             server_name="github",
             command="npx",

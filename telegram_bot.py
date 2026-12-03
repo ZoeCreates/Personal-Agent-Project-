@@ -20,7 +20,7 @@ from core.mcp_setup import create_mcp_client
 load_dotenv()
 init_db()
 
-mcp = asyncio.run(create_mcp_client())
+mcp = create_mcp_client()
 bus = MessageBus(mcp=mcp)
 telegram_channel = TelegramChannel()
 bus.register_channel(telegram_channel)

@@ -1,4 +1,3 @@
-import asyncio
 import hashlib
 import hmac
 import json
@@ -72,7 +71,7 @@ def _sse_payload(event_type: str, data):
     return f"data: {payload}\n\n"
 
 
-mcp = asyncio.run(create_mcp_client())
+mcp = create_mcp_client()
 bus = MessageBus(mcp=mcp)
 web_channel = WebChannel()
 bus.register_channel(web_channel)
