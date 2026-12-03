@@ -18,6 +18,7 @@ RUN mkdir -p workspace
 ENV PYTHONUNBUFFERED=1 \
     MY_AGENT_MCP_CONNECT_TIMEOUT=30
 
-# Memory, reminders and audit log live in ~/.my-agent; mount a volume there
+# The SQLite database (history, memory, reminders, approvals) and the audit log
+# live in ~/.my-agent; mount a volume there
 # APP_MODE=web runs the web UI, otherwise the Telegram bot
 CMD ["sh", "start.sh"]

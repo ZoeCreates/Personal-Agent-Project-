@@ -1,18 +1,56 @@
 import json
-from pathlib import Path
+import time
 from datetime import datetime
 
-from core.session_lock import get_session_lock, session_key
-
-SESSIONS_DIR = Path.home() / ".my-agent" / "sessions"
+from core.db import connect, db_path
 
 
 def init_db():
-    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    """Create the database (and import old JSONL/MEMORY.md data) if needed."""
+    with connect():
+        pass
+    print(f"  [Storage] SQLite: {db_path()}")
 
 
-def _session_file(user_id: str) -> Path:
-    return SESSIONS_DIR / f"{session_key(user_id)}.jsonl"
+def message_from_row(row) -> dict:
+    m = {"id": row["id"], "role": row["role"], "content": row["content"], "timestamp": row["timestamp"]}
+    if row["tools"]:
+        m["tools"] = json.loads(row["tools"])
+    return m
+
+
+def load_messages(user_id: str) -> list[dict]:
+    """All stored messages for a user, oldest first."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT id, role, content, tools, timestamp FROM messages"
+            " WHERE user_id = ? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+    return [message_from_row(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Long-term memory (one per user; used to be a single global MEMORY.md)
+# ---------------------------------------------------------------------------
+
+
+def get_memory(user_id: str) -> str:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT content FROM memories WHERE user_id = ?", (user_id,)
+        ).fetchone()
+    return row["content"] if row else ""
+
+
+def set_memory(user_id: str, content: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO memories (user_id, content, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(user_id) DO UPDATE SET content = excluded.content,"
+            " updated_at = excluded.updated_at",
+            (user_id, content, datetime.now().isoformat(timespec="seconds")),
+        )
 
 
 MAX_TOOL_RESULT_CHARS = 800
@@ -48,16 +86,19 @@ def format_tool_notes(tools: list[dict] | None) -> str:
 
 
 def save_message(user_id: str, role: str, content: str, tools: list[dict] | None = None):
-    entry = {
-        "role": role,
-        "content": content,
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-    if tools:
-        entry["tools"] = tools
-    with get_session_lock(user_id):
-        with open(_session_file(user_id), "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO messages (user_id, role, content, tools, timestamp, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                user_id,
+                role,
+                content,
+                json.dumps(tools, ensure_ascii=False) if tools else None,
+                datetime.now().strftime("%Y-%m-%d %H:%M"),
+                time.time(),
+            ),
+        )
 
     # AI 回复完成后检查是否需要触发 Dream 压缩。
     # 放到后台线程执行，回复不用等两次额外的 LLM 调用。
@@ -68,18 +109,7 @@ def save_message(user_id: str, role: str, content: str, tools: list[dict] | None
 
 
 def load_history(user_id: str, limit: int = 20) -> list:
-    path = _session_file(user_id)
-    if not path.exists():
-        return []
-
-    with get_session_lock(user_id):
-        lines = path.read_text(encoding="utf-8").strip().splitlines()
-    messages = []
-    for line in lines:
-        try:
-            messages.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
+    messages = load_messages(user_id)
 
     # 过滤空 content
     messages = [m for m in messages if m.get("content")]
@@ -132,7 +162,6 @@ def load_history(user_id: str, limit: int = 20) -> list:
 
 
 def clear_history(user_id: str):
-    path = _session_file(user_id)
-    with get_session_lock(user_id):
-        if path.exists():
-            path.unlink()
+    """Delete the conversation. Long-term memory is kept, as before."""
+    with connect() as conn:
+        conn.execute("DELETE FROM messages WHERE user_id = ?", (user_id,))

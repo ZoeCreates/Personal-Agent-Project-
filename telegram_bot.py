@@ -66,8 +66,10 @@ def start_reminder_checker(bot_app):
     def check():
         while True:
             for r in get_due_reminders():
-                # Mark sent first to avoid duplicate delivery if send fails
-                mark_sent(r["user_id"], r["message"], r["time"])
+                # Mark sent first to avoid duplicate delivery if send fails;
+                # skip it if another worker already claimed it.
+                if not mark_sent(r["user_id"], r["message"], r["time"], reminder_id=r["id"]):
+                    continue
                 try:
                     asyncio.run(
                         bot_app.bot.send_message(
