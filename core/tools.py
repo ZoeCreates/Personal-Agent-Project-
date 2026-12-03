@@ -1,8 +1,8 @@
-import math
 from pathlib import Path
 
 from ddgs import DDGS
 
+from core.safe_math import safe_eval
 from core.security.workspace_policy import READ, WRITE, get_workspace_policy
 
 # 工具注册表
@@ -36,8 +36,7 @@ def _policy_denial_message(operation: str, reason: str) -> str:
 def calculator(expression: str) -> str:
     """计算数学表达式"""
     try:
-        result = eval(expression, {"__builtins__": {}}, {"math": math})
-        return str(result)
+        return str(safe_eval(expression))
     except Exception as e:
         return f"计算错误: {e}"
 
