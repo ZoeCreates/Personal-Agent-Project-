@@ -2,6 +2,8 @@ import json
 from pathlib import Path
 from datetime import datetime
 
+from core.session_lock import get_session_lock, session_key
+
 SESSIONS_DIR = Path.home() / ".my-agent" / "sessions"
 
 
@@ -10,8 +12,7 @@ def init_db():
 
 
 def _session_file(user_id: str) -> Path:
-    safe_name = str(user_id).replace(":", "_")
-    return SESSIONS_DIR / f"{safe_name}.jsonl"
+    return SESSIONS_DIR / f"{session_key(user_id)}.jsonl"
 
 
 def save_message(user_id: str, role: str, content: str):
@@ -20,14 +21,16 @@ def save_message(user_id: str, role: str, content: str):
         "content": content,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
     }
-    with open(_session_file(user_id), "a", encoding="utf-8") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    with get_session_lock(user_id):
+        with open(_session_file(user_id), "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    # AI 回复完成后检查是否需要触发 Dream 压缩
+    # AI 回复完成后检查是否需要触发 Dream 压缩。
+    # 放到后台线程执行，回复不用等两次额外的 LLM 调用。
     if role == "assistant":
-        from core.memory_compressor import maybe_compress
+        from core.memory_compressor import maybe_compress_async
 
-        maybe_compress(user_id)
+        maybe_compress_async(user_id)
 
 
 def load_history(user_id: str, limit: int = 20) -> list:
@@ -35,7 +38,8 @@ def load_history(user_id: str, limit: int = 20) -> list:
     if not path.exists():
         return []
 
-    lines = path.read_text(encoding="utf-8").strip().splitlines()
+    with get_session_lock(user_id):
+        lines = path.read_text(encoding="utf-8").strip().splitlines()
     messages = []
     for line in lines:
         try:
@@ -94,5 +98,6 @@ def load_history(user_id: str, limit: int = 20) -> list:
 
 def clear_history(user_id: str):
     path = _session_file(user_id)
-    if path.exists():
-        path.unlink()
+    with get_session_lock(user_id):
+        if path.exists():
+            path.unlink()
