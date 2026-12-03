@@ -356,7 +356,8 @@ def approve_approval(approval_id):
         return jsonify({"error": "approval not found"}), 404
     if item.user_id != current_user_id():
         return jsonify({"error": "approval does not belong to this user"}), 403
-    if item.status != PENDING:
+    # claim() flips pending -> running atomically, so a double click can't run it twice
+    if store.claim(approval_id) is None:
         return jsonify({"approval": item.to_dict()}), 409
 
     result, trace = AgentRunner.execute_tool_after_approval(
@@ -370,7 +371,31 @@ def approve_approval(approval_id):
         result=result,
         error="" if trace.success else result,
     )
-    return jsonify({"approval": updated.to_dict() if updated else item.to_dict()})
+
+    # Hand the result back to the agent so it can finish the original request.
+    reply = ""
+    try:
+        agent = bus._get_agent(item.user_id)
+        reply = agent.loop.continue_after_approval(
+            tool_name=item.tool_name,
+            args=item.args,
+            result=result,
+            success=trace.success,
+        )
+    except Exception:
+        app.logger.exception("Agent follow-up after approval failed")
+    if reply:
+        updated = store.set_followup(approval_id, reply) or updated
+
+    return jsonify(
+        {"approval": updated.to_dict() if updated else item.to_dict(), "reply": reply}
+    )
+
+
+@app.route("/api/approvals/followups")
+def approval_followups():
+    """Agent replies produced after an approval, for the chat page to show once."""
+    return jsonify({"messages": get_approval_store().take_followups(current_user_id())})
 
 
 @app.route("/api/settings", methods=["POST"])
