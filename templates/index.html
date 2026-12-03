@@ -158,7 +158,17 @@
         }
       }
 
+      // Show the agent's reply after a tool approved in Settings has run
+      async function pollApprovalFollowups() {
+        const res = await fetch("/api/approvals/followups");
+        const data = await res.json();
+        for (const msg of data.messages || []) {
+          addMessage("agent", msg);
+        }
+      }
+
       setInterval(refreshApprovalsBanner, 5000);
+      setInterval(pollApprovalFollowups, 5000);
       refreshApprovalsBanner();
 
       async function clearHistory() {

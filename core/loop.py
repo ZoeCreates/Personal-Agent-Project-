@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Iterator
@@ -53,12 +54,36 @@ class AgentLoop:
         if final_content:
             save_message(self.user_id, "assistant", final_content)
 
-    def build_context(self, user_input: str) -> AgentContext:
+    def continue_after_approval(
+        self, *, tool_name: str, args: dict, result: str, success: bool
+    ) -> str:
+        """Resume the conversation after the user approved a pending tool call.
+
+        The tool has already run. Its result goes back to the model as a note
+        (not saved as a user message), and the model's reply is saved like any
+        other assistant turn.
+        """
+        outcome = "ran successfully" if success else "was approved but failed"
+        note = (
+            f"[Approval update] The user approved the pending {tool_name} call "
+            f"with arguments {json.dumps(args, ensure_ascii=False)}. It {outcome}. "
+            f"Tool result:\n{result}\n\n"
+            "Continue the user's earlier request using this result, and tell the "
+            "user what happened in plain language."
+        )
+        context = self.build_context(note, persist_user=False)
+        reply = self.runner.run(context).content
+        if reply:
+            save_message(self.user_id, "assistant", reply)
+        return reply
+
+    def build_context(self, user_input: str, persist_user: bool = True) -> AgentContext:
         # Rebuild every turn so MEMORY.md / SOUL.md / skills updates take effect
         # without restarting the process or clearing the conversation.
         self.system_prompt = self.build_system_prompt()
         history = load_history(self.user_id)
-        save_message(self.user_id, "user", user_input)
+        if persist_user:
+            save_message(self.user_id, "user", user_input)
         if history:
             print(f"  [记忆加载] 用户 {self.user_id}，读取 {len(history)} 条历史")
 
