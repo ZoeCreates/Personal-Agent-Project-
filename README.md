@@ -12,7 +12,7 @@ It also includes an optional local fine-tuning workflow (MLX + QLoRA) that train
 - **Multiple providers with fallback**: Anthropic, OpenAI, and any OpenAI-compatible API (Groq, Ollama, etc.). If the primary model fails, the agent retries with each model in `FALLBACK_MODELS`.
 - **Built-in tools**: calculator, web search (DuckDuckGo), weather, stock prices (yfinance), current time, reminders, Notion to-dos, and workspace file read/write.
 - **MCP**: connects to the filesystem MCP server on startup, and to the GitHub MCP server when `GITHUB_TOKEN` is set.
-- **Memory**: per-user conversation history. When history gets long, or after 15 minutes of inactivity, older turns are compressed into a summary (the "Dream" mechanism).
+- **Memory**: per-user conversation history and per-user long-term memory, stored in SQLite (`~/.my-agent/agent.db`, override with `MY_AGENT_DB`). When history gets long, or after 15 minutes of inactivity, older turns are compressed into a summary (the "Dream" mechanism) and the user's long-term memory is updated. Reminders and tool approvals live in the same database. Data from older versions (session JSONL files, `MEMORY.md`, `reminders.jsonl`, `approvals.json`) is imported automatically the first time the database is created.
 - **Skills**: prompt-based skill packs at `skills/<name>/SKILL.md` (ships with `research` and `code-review`), loaded by the agent on demand.
 - **Safety**:
   - File access is limited to configured directories (by default, writes are allowed only in `workspace/`)
@@ -36,7 +36,8 @@ It also includes an optional local fine-tuning workflow (MLX + QLoRA) that train
 │   ├── message_bus.py   # Shared message format and routing
 │   ├── tools.py         # Built-in tools
 │   ├── mcp_client.py    # MCP client
-│   ├── memory.py        # Conversation history
+│   ├── db.py            # SQLite schema, connections, one-time import of old files
+│   ├── memory.py        # Conversation history and per-user long-term memory
 │   ├── memory_compressor.py
 │   ├── reminder.py      # Scheduled reminders
 │   ├── skills.py        # Skill loading
@@ -97,7 +98,7 @@ MY_AGENT_DISABLE_MCP=1 python -m unittest discover tests
 
 The `Dockerfile` runs either app through `start.sh`: the Telegram bot by default, or the web UI (served by gunicorn) when `APP_MODE=web`. On Railway, run them as two services from the same repo:
 
-- **Bot service**: no extra variables. Mount a volume at `/root/.my-agent` so memory and reminders survive redeploys.
+- **Bot service**: no extra variables. Mount a volume at `/root/.my-agent` so the SQLite database (history, memory, reminders) survives redeploys.
 - **Web service**: set `APP_MODE=web` and `WEB_PASSWORD`, then generate a public domain. Visitors sign in with the password, and each browser gets its own conversation.
 
 Only one copy of the Telegram bot can poll at a time, so stop the local bot once the deployed one is running.

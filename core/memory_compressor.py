@@ -3,52 +3,25 @@ Dream 机制 — 记忆压缩
 当对话历史超过阈值时，把旧的对话压缩成一段摘要，保留最近的完整对话。
 """
 
-import json
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path
 
-from core.session_lock import get_session_lock, session_key
-from core.memory import format_tool_notes
+from core.db import connect, transaction
+from core.memory import format_tool_notes, get_memory, load_messages, set_memory
+from core.session_lock import session_key
 
-COMPRESS_THRESHOLD = 30  # 超过这么多行就触发压缩
+COMPRESS_THRESHOLD = 30  # 超过这么多条消息就触发压缩
 TOKEN_THRESHOLD = 8000  # 估算 token 数超过此值也触发压缩
 KEEP_RECENT = 10  # 压缩时保留最近几条不动
 IDLE_MINUTES = 15  # 用户空闲多少分钟后自动压缩
-
-SESSIONS_DIR = Path.home() / ".my-agent" / "sessions"
 
 # 后台压缩：单个 worker 串行执行，回复不用等压缩里的 LLM 调用
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dream")
 # 正在压缩的用户，避免同一用户重复排队或并发压缩
 _in_progress: set[str] = set()
 _in_progress_lock = threading.Lock()
-# MEMORY.md 是全局文件，读-改-写整个过程串行
-_memory_lock = threading.Lock()
-
-
-def _session_file(user_id: str) -> Path:
-    return SESSIONS_DIR / f"{session_key(user_id)}.jsonl"
-
-
-def _read_lines(path: Path) -> list:
-    if not path.exists():
-        return []
-    return [
-        l for l in path.read_text(encoding="utf-8").strip().splitlines() if l.strip()
-    ]
-
-
-def _parse(lines: list) -> list:
-    messages = []
-    for line in lines:
-        try:
-            messages.append(json.loads(line))
-        except json.JSONDecodeError:
-            continue
-    return messages
 
 
 def estimate_tokens(messages: list) -> int:
@@ -67,13 +40,15 @@ def estimate_tokens(messages: list) -> int:
 
 
 def needs_compress(user_id: str) -> bool:
-    """行数 >= COMPRESS_THRESHOLD 或估算 token 数 >= TOKEN_THRESHOLD。"""
-    with get_session_lock(user_id):
-        lines = _read_lines(_session_file(user_id))
-    if len(lines) >= COMPRESS_THRESHOLD:
+    """消息数 >= COMPRESS_THRESHOLD 或估算 token 数 >= TOKEN_THRESHOLD。"""
+    with connect() as conn:
+        count = conn.execute(
+            "SELECT COUNT(*) FROM messages WHERE user_id = ?", (user_id,)
+        ).fetchone()[0]
+    if count >= COMPRESS_THRESHOLD:
         return True
-    # 行数不够时才做 token 估算（避免每次都解析 JSON）
-    return estimate_tokens(_parse(lines)) >= TOKEN_THRESHOLD
+    # 条数不够时才做 token 估算
+    return estimate_tokens(load_messages(user_id)) >= TOKEN_THRESHOLD
 
 
 def maybe_compress(user_id: str) -> bool:
@@ -108,10 +83,11 @@ def maybe_compress_async(user_id: str) -> Future | None:
 def compress(user_id: str) -> bool:
     """
     执行压缩（同一用户同一时间只跑一个）：
-    1. 加锁读取全部历史，记下快照
-    2. 不持锁调用 LLM 生成摘要（耗时几秒，期间新消息可以照常写入）
-    3. 再加锁：把 [摘要] + [最近 KEEP_RECENT 条] + [压缩期间新追加的消息] 写回
-    4. 更新 MEMORY.md
+    1. 读出全部历史（快照），记下要压缩的消息 id
+    2. 不占写锁调用 LLM 生成摘要（耗时几秒，期间新消息可以照常写入）
+    3. 一个事务里：确认这些 id 都还在，删掉它们，插入一条新摘要。
+       压缩期间新写入的消息 id 不在删除列表里，不会被动到。
+    4. 更新这个用户的长期记忆
     返回 True 表示写回了压缩结果。
     """
     key = session_key(user_id)
@@ -127,12 +103,7 @@ def compress(user_id: str) -> bool:
 
 
 def _compress(user_id: str) -> bool:
-    path = _session_file(user_id)
-    lock = get_session_lock(user_id)
-
-    with lock:
-        snapshot = _read_lines(path)
-    messages = _parse(snapshot)
+    messages = load_messages(user_id)  # 快照
 
     # 跳过已有的 summary 条目，只对原始对话计数
     raw = [m for m in messages if m.get("role") != "summary"]
@@ -150,36 +121,32 @@ def _compress(user_id: str) -> bool:
     old_summaries = [m for m in messages if m.get("role") == "summary"]
     summary_text = _summarize(old_summaries + to_compress)
 
-    new_summary = {
-        "role": "summary",
-        "content": summary_text,
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M"),
-    }
-
-    with lock:
-        current = _read_lines(path)
-        if current[: len(snapshot)] != snapshot:
-            # 压缩期间文件被清空或改写（例如用户 /clear），放弃这次结果，不覆盖
+    replaced_ids = [m["id"] for m in old_summaries + to_compress]
+    placeholders = ",".join("?" * len(replaced_ids))
+    with transaction() as conn:
+        still_there = conn.execute(
+            f"SELECT COUNT(*) FROM messages WHERE user_id = ? AND id IN ({placeholders})",
+            (user_id, *replaced_ids),
+        ).fetchone()[0]
+        if still_there != len(replaced_ids):
+            # 压缩期间会话被清空或改写（例如用户 /clear），放弃这次结果
             print(f"  [Dream] 用户 {user_id}：会话在压缩期间被修改，放弃本次压缩")
             return False
-        appended = current[len(snapshot) :]  # 压缩期间新追加的消息，原样保留
+        conn.execute(
+            f"DELETE FROM messages WHERE user_id = ? AND id IN ({placeholders})",
+            (user_id, *replaced_ids),
+        )
+        conn.execute(
+            "INSERT INTO messages (user_id, role, content, tools, timestamp, created_at)"
+            " VALUES (?, 'summary', ?, NULL, ?, ?)",
+            (user_id, summary_text, datetime.now().strftime("%Y-%m-%d %H:%M"), time.time()),
+        )
 
-        new_lines = [json.dumps(new_summary, ensure_ascii=False)]
-        new_lines += [json.dumps(m, ensure_ascii=False) for m in to_keep_raw]
-        new_lines += appended
-        path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    print(f"  [Dream] 完成，{len(replaced_ids)} 条消息合并成 1 条摘要")
 
-    print(
-        f"  [Dream] 完成，文件从 {len(snapshot)} 行压缩至 {len(new_lines)} 行"
-        + (f"（含压缩期间新增 {len(appended)} 行）" if appended else "")
-    )
-
-    # 同步更新跨 session 的长期记忆
-    _update_memory_md(old_summaries + to_compress)
+    # 同步更新这个用户的长期记忆
+    _update_memory_md(user_id, old_summaries + to_compress)
     return True
-
-
-MEMORY_FILE = Path.home() / ".my-agent" / "MEMORY.md"
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +158,7 @@ _compactor_lock = threading.Lock()
 
 
 class IdleCompactor:
-    """后台守护线程：每分钟扫描所有 session 文件，对空闲超过 IDLE_MINUTES 的用户触发 Dream 压缩。"""
+    """后台守护线程：每分钟扫描一次，对空闲超过 IDLE_MINUTES 且消息够多的用户触发 Dream 压缩。"""
 
     def __init__(self, interval: int = 60):
         self._interval = interval
@@ -212,21 +179,21 @@ class IdleCompactor:
             self._check_all()
 
     def _check_all(self):
-        if not SESSIONS_DIR.exists():
+        cutoff = time.time() - IDLE_MINUTES * 60
+        try:
+            with connect() as conn:
+                rows = conn.execute(
+                    "SELECT user_id, MAX(created_at) AS last_at FROM messages"
+                    " GROUP BY user_id HAVING COUNT(*) >= ? AND MAX(created_at) < ?",
+                    (COMPRESS_THRESHOLD, cutoff),
+                ).fetchall()
+        except Exception:
             return
-        now = time.time()
-        for session_file in SESSIONS_DIR.glob("*.jsonl"):
+        for row in rows:
             try:
-                idle_sec = now - session_file.stat().st_mtime
-                if idle_sec < IDLE_MINUTES * 60:
-                    continue
-                if len(_read_lines(session_file)) < COMPRESS_THRESHOLD:
-                    continue
-                user_id = session_file.stem  # safe_name，传给 compress() 可直接用
-                print(
-                    f"  [Dream] 用户 {user_id} 空闲 {idle_sec / 60:.0f} 分钟，触发自动压缩"
-                )
-                compress(user_id)
+                idle_min = (time.time() - row["last_at"]) / 60
+                print(f"  [Dream] 用户 {row['user_id']} 空闲 {idle_min:.0f} 分钟，触发自动压缩")
+                compress(row["user_id"])
             except Exception:
                 pass  # 不让异常中断整个扫描
 
@@ -245,19 +212,19 @@ def start_idle_compactor() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _update_memory_md(messages: list) -> None:
+def _update_memory_md(user_id: str, messages: list) -> None:
     """
-    根据对话内容重写 MEMORY.md（长期记忆，跨 session 持久）。
+    根据对话内容重写这个用户的长期记忆（以前是全局 MEMORY.md，现在每个用户一份）。
     LLM 读取现有内容 + 新对话，输出更新后的完整 Markdown。
     """
-    with _memory_lock:
-        _rewrite_memory_md(messages)
+    # 同一用户同一时间只有一个压缩在跑（_in_progress），读-改-写不会互相覆盖
+    _rewrite_memory_md(user_id, messages)
 
 
-def _rewrite_memory_md(messages: list) -> None:
+def _rewrite_memory_md(user_id: str, messages: list) -> None:
     from core.llm import LLMClient
 
-    existing = MEMORY_FILE.read_text(encoding="utf-8") if MEMORY_FILE.exists() else ""
+    existing = get_memory(user_id)
 
     dialog_text = ""
     for m in messages:
@@ -305,9 +272,8 @@ def _rewrite_memory_md(messages: list) -> None:
     )
     new_content = response.content.strip()
     if new_content:
-        MEMORY_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MEMORY_FILE.write_text(new_content, encoding="utf-8")
-        print(f"  [Dream] MEMORY.md 已更新")
+        set_memory(user_id, new_content)
+        print(f"  [Dream] 用户 {user_id} 的长期记忆已更新")
 
 
 def _summarize(messages: list) -> str:

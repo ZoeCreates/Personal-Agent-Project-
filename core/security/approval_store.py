@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Any
 from uuid import uuid4
+
+from core.db import connect, db_path, transaction
 
 PENDING = "pending"
 RUNNING = "running"  # claimed by an approve request, tool is executing
@@ -18,13 +19,6 @@ FAILED = "failed"
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
-
-
-def default_approvals_file() -> Path:
-    return Path(
-        os.getenv("MY_AGENT_APPROVALS_FILE")
-        or Path.home() / ".my-agent" / "approvals.json"
-    ).expanduser()
 
 
 @dataclass
@@ -53,57 +47,36 @@ class ApprovalRequest:
         return cls(**{k: v for k, v in data.items() if k in known})
 
 
+_COLUMNS = [f.name for f in fields(ApprovalRequest)]
+
+
+def _from_row(row) -> ApprovalRequest:
+    data = dict(row)
+    data["args"] = json.loads(data["args"] or "{}")
+    data["followup_delivered"] = bool(data["followup_delivered"])
+    return ApprovalRequest.from_dict(data)
+
+
 class ApprovalStore:
-    """Queue for human-approved tool execution, saved to a JSON file so pending
-    approvals survive a restart. Pass path=None for a purely in-memory store."""
+    """Queue for human-approved tool execution, stored in SQLite so pending
+    approvals survive a restart. `path` is the database file (default: the
+    agent's main database)."""
 
     def __init__(self, path: Path | None = None):
-        self._items: dict[str, ApprovalRequest] = {}
-        self._lock = Lock()
-        self._path = path
-        self._load()
+        self._path = path or db_path()
+        with connect(self._path) as conn:
+            # The process died mid-execution; we can't know whether the tool
+            # finished, so don't run it again automatically.
+            conn.execute(
+                "UPDATE approvals SET status = ?, error = ?,"
+                " decided_at = CASE WHEN decided_at = '' THEN ? ELSE decided_at END"
+                " WHERE status = ?",
+                (FAILED, "Interrupted by a restart while running; not retried.", _now(), RUNNING),
+            )
 
-    # ------------------------------------------------------------------
-    # Persistence
-    # ------------------------------------------------------------------
-
-    def _load(self) -> None:
-        if self._path is None or not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            print(f"  [Approvals] 读取 {self._path} 失败，从空队列开始：{exc}")
-            return
-        for data in raw:
-            item = ApprovalRequest.from_dict(data)
-            if item.status == RUNNING:
-                # The process died mid-execution; we can't know whether the tool
-                # finished, so don't run it again automatically.
-                item.status = FAILED
-                item.error = "Interrupted by a restart while running; not retried."
-                item.decided_at = item.decided_at or _now()
-            self._items[item.id] = item
-
-    def _save_locked(self) -> None:
-        """Write all items atomically. Caller must hold self._lock."""
-        if self._path is None:
-            return
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_name(self._path.name + ".tmp")
-        tmp.write_text(
-            json.dumps(
-                [item.to_dict() for item in self._items.values()],
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        os.replace(tmp, self._path)  # readers never see a half-written file
-
-    # ------------------------------------------------------------------
-    # Queue operations
-    # ------------------------------------------------------------------
+    def _get(self, conn, approval_id: str) -> ApprovalRequest | None:
+        row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        return _from_row(row) if row else None
 
     def create(
         self,
@@ -122,9 +95,15 @@ class ApprovalStore:
             reason=reason,
             risk=risk,
         )
-        with self._lock:
-            self._items[item.id] = item
-            self._save_locked()
+        data = item.to_dict()
+        data["args"] = json.dumps(item.args, ensure_ascii=False)
+        data["followup_delivered"] = int(item.followup_delivered)
+        with connect(self._path) as conn:
+            conn.execute(
+                f"INSERT INTO approvals ({', '.join(_COLUMNS)})"
+                f" VALUES ({', '.join('?' * len(_COLUMNS))})",
+                [data[c] for c in _COLUMNS],
+            )
         return item
 
     def list(
@@ -133,49 +112,50 @@ class ApprovalStore:
         user_id: str | None = None,
         status: str | None = None,
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            items = list(self._items.values())
+        query, params = "SELECT * FROM approvals WHERE 1 = 1", []
         if user_id is not None:
-            items = [item for item in items if item.user_id == user_id]
+            query += " AND user_id = ?"
+            params.append(user_id)
         if status is not None:
-            items = [item for item in items if item.status == status]
-        return [item.to_dict() for item in sorted(items, key=lambda item: item.created_at)]
+            query += " AND status = ?"
+            params.append(status)
+        query += " ORDER BY created_at, rowid"
+        with connect(self._path) as conn:
+            rows = conn.execute(query, params).fetchall()
+        return [_from_row(r).to_dict() for r in rows]
 
     def get(self, approval_id: str) -> ApprovalRequest | None:
-        with self._lock:
-            return self._items.get(approval_id)
+        with connect(self._path) as conn:
+            return self._get(conn, approval_id)
 
     def clear(self) -> None:
-        with self._lock:
-            self._items.clear()
-            self._save_locked()
+        with connect(self._path) as conn:
+            conn.execute("DELETE FROM approvals")
 
     def claim(self, approval_id: str) -> ApprovalRequest | None:
         """Atomically move a pending approval to RUNNING.
 
-        Returns None if it is not pending, so a double click (or two tabs)
-        can never execute the same tool twice.
+        The UPDATE only matches a pending row, so of two approve requests
+        (a double click, two tabs, or two processes) exactly one gets the row
+        and the other gets None. The tool can never run twice.
         """
-        with self._lock:
-            item = self._items.get(approval_id)
-            if item is None or item.status != PENDING:
+        with transaction(self._path) as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET status = ? WHERE id = ? AND status = ?",
+                (RUNNING, approval_id, PENDING),
+            )
+            if cur.rowcount == 0:
                 return None
-            item.status = RUNNING
-            self._save_locked()
-            return item
+            return self._get(conn, approval_id)
 
     def deny(self, approval_id: str, reason: str = "") -> ApprovalRequest | None:
-        with self._lock:
-            item = self._items.get(approval_id)
-            if item is None:
-                return None
-            if item.status != PENDING:
-                return item
-            item.status = DENIED
-            item.error = reason or "Denied by user"
-            item.decided_at = _now()
-            self._save_locked()
-            return item
+        with transaction(self._path) as conn:
+            conn.execute(
+                "UPDATE approvals SET status = ?, error = ?, decided_at = ?"
+                " WHERE id = ? AND status = ?",
+                (DENIED, reason or "Denied by user", _now(), approval_id, PENDING),
+            )
+            return self._get(conn, approval_id)
 
     def mark_executed(
         self,
@@ -184,54 +164,47 @@ class ApprovalStore:
         result: str,
         error: str = "",
     ) -> ApprovalRequest | None:
-        with self._lock:
-            item = self._items.get(approval_id)
-            if item is None:
-                return None
-            item.status = FAILED if error else EXECUTED
-            item.result = result
-            item.error = error
-            item.decided_at = _now()
-            self._save_locked()
-            return item
+        with transaction(self._path) as conn:
+            conn.execute(
+                "UPDATE approvals SET status = ?, result = ?, error = ?, decided_at = ?"
+                " WHERE id = ?",
+                (FAILED if error else EXECUTED, result, error, _now(), approval_id),
+            )
+            return self._get(conn, approval_id)
 
     def set_followup(self, approval_id: str, text: str) -> ApprovalRequest | None:
-        with self._lock:
-            item = self._items.get(approval_id)
-            if item is None:
-                return None
-            item.followup = text
-            item.followup_delivered = False
-            self._save_locked()
-            return item
+        with transaction(self._path) as conn:
+            conn.execute(
+                "UPDATE approvals SET followup = ?, followup_delivered = 0 WHERE id = ?",
+                (text, approval_id),
+            )
+            return self._get(conn, approval_id)
 
     def take_followups(self, user_id: str) -> list[str]:
         """Return this user's undelivered follow-up replies and mark them delivered."""
-        with self._lock:
-            ready = sorted(
-                (
-                    item
-                    for item in self._items.values()
-                    if item.user_id == user_id
-                    and item.followup
-                    and not item.followup_delivered
-                ),
-                key=lambda item: item.decided_at,
+        with transaction(self._path) as conn:
+            rows = conn.execute(
+                "SELECT id, followup FROM approvals"
+                " WHERE user_id = ? AND followup != '' AND followup_delivered = 0"
+                " ORDER BY decided_at, rowid",
+                (user_id,),
+            ).fetchall()
+            conn.executemany(
+                "UPDATE approvals SET followup_delivered = 1 WHERE id = ?",
+                [(r["id"],) for r in rows],
             )
-            for item in ready:
-                item.followup_delivered = True
-            if ready:
-                self._save_locked()
-            return [item.followup for item in ready]
+        return [r["followup"] for r in rows]
 
 
-_default_store: ApprovalStore | None = None
+_default_stores: dict[str, ApprovalStore] = {}
 _default_lock = Lock()
 
 
 def get_approval_store() -> ApprovalStore:
-    global _default_store
+    """One store per database path (the path can change in tests via MY_AGENT_DB)."""
+    path = db_path()
     with _default_lock:
-        if _default_store is None:
-            _default_store = ApprovalStore(default_approvals_file())
-        return _default_store
+        store = _default_stores.get(str(path))
+        if store is None:
+            store = _default_stores[str(path)] = ApprovalStore(path)
+        return store

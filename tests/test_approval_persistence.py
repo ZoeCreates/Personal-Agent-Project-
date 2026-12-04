@@ -36,7 +36,7 @@ class ApprovalStorePersistenceTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "approvals.json"
+        self.path = Path(tmp.name) / "agent.db"
 
     def test_pending_approval_survives_restart(self):
         item = _create(ApprovalStore(self.path))
@@ -79,9 +79,13 @@ class ApprovalStorePersistenceTest(unittest.TestCase):
         self.assertEqual(store.take_followups("u1"), [])
         self.assertEqual(ApprovalStore(self.path).take_followups("u2"), ["done for u2"])
 
-    def test_corrupt_file_starts_empty(self):
-        self.path.write_text("{not json", encoding="utf-8")
-        self.assertEqual(ApprovalStore(self.path).list(), [])
+    def test_two_processes_cannot_both_claim(self):
+        # Two store objects on one database file, like the web app and a second
+        # worker process: the conditional UPDATE lets only one of them win.
+        item = _create(ApprovalStore(self.path))
+        first, second = ApprovalStore(self.path), ApprovalStore(self.path)
+        self.assertIsNotNone(first.claim(item.id))
+        self.assertIsNone(second.claim(item.id))
 
 
 class FakeRunner:

@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import json
-import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
 
 from core import memory
 from core.context import RunnerResult, ToolTrace
 from core.loop import AgentLoop
+from db_helper import use_temp_db
 
 
 class _FakeRunner:
@@ -34,26 +32,16 @@ class _FakeRunner:
 
 class ToolHistoryTest(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
-        sessions = Path(self._tmp.name) / "sessions"
-        sessions.mkdir()
+        use_temp_db(self)
         self._patches = [
-            patch.object(memory, "SESSIONS_DIR", sessions),
             patch("core.memory_compressor.maybe_compress_async"),
-            patch("core.loop.Path.home", return_value=Path(self._tmp.name)),
         ]
         for p in self._patches:
             p.start()
-        self.sessions = sessions
-
-    def tearDown(self):
-        for p in reversed(self._patches):
-            p.stop()
-        self._tmp.cleanup()
+            self.addCleanup(p.stop)
 
     def _lines(self, user_id):
-        path = self.sessions / f"{user_id}.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        return memory.load_messages(user_id)
 
     def test_last_assistant_reply_is_kept_in_history(self):
         memory.save_message("u", "user", "my name is Zoe")

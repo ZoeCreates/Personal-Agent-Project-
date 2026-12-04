@@ -12,7 +12,7 @@
 - **多模型 + 自动降级**：支持 Anthropic、OpenAI，以及任意 OpenAI 兼容接口（Groq、Ollama 等）。主模型失败时按 `FALLBACK_MODELS` 依次重试。
 - **内置工具**：计算器、联网搜索（DuckDuckGo）、天气、股价（yfinance）、当前时间、定时提醒、Notion 待办查询、工作区文件读写。
 - **MCP**：启动时自动连接 filesystem MCP server；配置了 `GITHUB_TOKEN` 时再连接 GitHub MCP server。
-- **记忆**：每个用户独立保存会话历史；历史过长或空闲 15 分钟后自动压缩成摘要（“Dream” 机制）。
+- **记忆**：每个用户独立保存会话历史和长期记忆，存在 SQLite（`~/.my-agent/agent.db`，可用 `MY_AGENT_DB` 改路径）。历史过长或空闲 15 分钟后自动压缩成摘要（“Dream” 机制），并更新该用户的长期记忆。提醒和工具审批也在同一个数据库里。旧版本的数据（会话 JSONL、`MEMORY.md`、`reminders.jsonl`、`approvals.json`）会在第一次创建数据库时自动导入。
 - **Skills**：`skills/<name>/SKILL.md` 形式的提示词技能包（自带 `research`、`code-review`），Agent 按需加载。
 - **安全**：
   - 文件读写限制在指定目录内（默认只允许写 `workspace/`）
@@ -36,7 +36,8 @@
 │   ├── message_bus.py   # 统一消息格式与路由
 │   ├── tools.py         # 内置工具
 │   ├── mcp_client.py    # MCP 客户端
-│   ├── memory.py        # 会话历史
+│   ├── db.py            # SQLite 表结构、连接、旧文件一次性导入
+│   ├── memory.py        # 会话历史和每个用户的长期记忆
 │   ├── memory_compressor.py
 │   ├── reminder.py      # 定时提醒
 │   ├── skills.py        # Skills 加载
@@ -97,7 +98,7 @@ MY_AGENT_DISABLE_MCP=1 python -m unittest discover tests
 
 `Dockerfile` 通过 `start.sh` 启动：默认运行 Telegram Bot；设置 `APP_MODE=web` 时运行 Web UI（由 gunicorn 提供服务）。在 Railway 上用同一个仓库建两个服务：
 
-- **Bot 服务**：不需要额外变量。在 `/root/.my-agent` 挂载一个 volume，重新部署后记忆和提醒不会丢失。
+- **Bot 服务**：不需要额外变量。在 `/root/.my-agent` 挂载一个 volume，重新部署后 SQLite 数据库（历史、记忆、提醒）不会丢失。
 - **Web 服务**：设置 `APP_MODE=web` 和 `WEB_PASSWORD`，然后生成公开域名。访客输入密码登录，每个浏览器有独立的对话。
 
 同一时间只能有一个 Telegram Bot 在轮询，云端运行后请停掉本地的 Bot。

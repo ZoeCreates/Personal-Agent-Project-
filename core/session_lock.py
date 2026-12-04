@@ -1,28 +1,13 @@
-"""Per-user locks for session files.
+"""Session key helper.
 
-The session JSONL is appended by save_message and rewritten by Dream compression,
-which may run on a background thread. Both take the same per-user lock so a
-rewrite can never interleave with an append.
+Sessions used to be JSONL files guarded by per-user locks. They now live in
+SQLite, whose transactions do that job, so only the key normalisation is left
+(used to track which users have a Dream compression running).
 """
 
 from __future__ import annotations
 
-import threading
-
-_locks: dict[str, threading.Lock] = {}
-_registry_lock = threading.Lock()
-
 
 def session_key(user_id: str) -> str:
-    """Same normalisation as the session file name (':' is not file-safe)."""
+    """Same normalisation as the old session file name (':' is not file-safe)."""
     return str(user_id).replace(":", "_")
-
-
-def get_session_lock(user_id: str) -> threading.Lock:
-    key = session_key(user_id)
-    with _registry_lock:
-        lock = _locks.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _locks[key] = lock
-        return lock

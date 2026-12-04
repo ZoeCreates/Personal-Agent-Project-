@@ -7,7 +7,7 @@ from typing import Iterator
 
 from core.context import AgentContext, ToolTrace
 from core.guest import GUEST_PROMPT_NOTE, guest_mode_enabled, guest_tool_allowed
-from core.memory import load_history, save_message, tool_records
+from core.memory import get_memory, load_history, save_message, tool_records
 from core.runner import AgentRunner
 from core.tools import TOOLS
 
@@ -100,7 +100,7 @@ class AgentLoop:
         return reply
 
     def build_context(self, user_input: str, persist_user: bool = True) -> AgentContext:
-        # Rebuild every turn so MEMORY.md / SOUL.md / skills updates take effect
+        # Rebuild every turn so long-term memory / SOUL.md / skills updates take effect
         # without restarting the process or clearing the conversation.
         self.system_prompt = self.build_system_prompt()
         history = load_history(self.user_id)
@@ -131,12 +131,8 @@ class AgentLoop:
             soul_file.read_text(encoding="utf-8").strip() if soul_file.exists() else ""
         )
 
-        memory_file = Path.home() / ".my-agent" / "MEMORY.md"
-        memory_content = (
-            memory_file.read_text(encoding="utf-8").strip()
-            if memory_file.exists()
-            else ""
-        )
+        # Each user has their own long-term memory (it used to be one shared MEMORY.md).
+        memory_content = get_memory(self.user_id).strip()
 
         soul_section = soul_content + "\n\n" if soul_content else ""
 

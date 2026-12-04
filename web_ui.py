@@ -283,8 +283,9 @@ def reminders_poll():
 
     due = []
     for r in get_due_reminders(user_id=current_user_id()):
-        due.append(r["message"])
-        mark_sent(r["user_id"], r["message"], r["time"])
+        # Only the poll that claims it shows it, so two tabs don't both pop it up.
+        if mark_sent(r["user_id"], r["message"], r["time"], reminder_id=r["id"]):
+            due.append(r["message"])
     return jsonify({"reminders": due})
 
 
